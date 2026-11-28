@@ -14,6 +14,7 @@ import {
 import {
   importerPattern,
   isUnitTestFile,
+  routeTestFiles,
   selectImportingTests
 } from './check-changed-direct-tests.mjs'
 import { planChangedChecks } from './check-changed-selection.mjs'
@@ -169,6 +170,27 @@ function selectDirectTests(root, related) {
   return [...direct]
 }
 
+// The sub-project's own Vitest, not the root's: a missing install must fail, not borrow root deps.
+function findProjectVitest(root, dir) {
+  for (let current = dir; current !== '.'; current = path.posix.dirname(current)) {
+    const manifest = path.join(root, current, 'node_modules', 'vitest', 'package.json')
+    if (existsSync(manifest)) {
+      const { bin } = JSON.parse(readFileSync(manifest, 'utf8'))
+      return path.join(path.dirname(manifest), typeof bin === 'string' ? bin : bin.vitest)
+    }
+  }
+  return null
+}
+
+function installRootOf(root, dir) {
+  for (let current = dir; current !== '.'; current = path.posix.dirname(current)) {
+    if (existsSync(path.join(root, current, 'pnpm-lock.yaml'))) {
+      return current
+    }
+  }
+  return dir
+}
+
 // Why before importing @orca/process-host: its dist is what this builds, and a cache hit skips both.
 function buildWorkspacePackages(root, env) {
   const pnpm = resolvePnpmCliInvocation()
@@ -185,12 +207,12 @@ function buildWorkspacePackages(root, env) {
   }
 }
 
-function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive }) {
+function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive, rootInclude }) {
   const node = process.execPath
   const oxlint = resolveOxcCliInvocation('oxlint', 'oxlint', root)
   const oxfmt = resolveOxcCliInvocation('oxfmt', 'oxfmt', root)
   const existing = files.filter((file) => existsSync(path.join(root, file)))
-  const step = (program, args) => ({ program, args })
+  const step = (program, args, cwd) => ({ program, args, cwd })
   const tasks = []
 
   if (plan.typecheckProjects.length > 0) {
@@ -208,9 +230,16 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive 
   }
   const related = plan.unitTests.related.filter((file) => existsSync(path.join(root, file)))
   const colocated = plan.unitTests.colocated.filter((file) => existsSync(path.join(root, file)))
-  const direct = transitive ? null : selectDirectTests(root, related)
-  const explicit = [...new Set([...(direct ?? []), ...colocated])].sort()
-  const useRelated = direct === null && related.length > 0
+  const direct = selectDirectTests(root, related)
+  const useRelated = (transitive || direct === null) && related.length > 0
+  // Sub-project tests run one hop even under --related: the root config's graph never reaches them.
+  const routed = routeTestFiles(
+    [...new Set([...(direct ?? related.filter(isUnitTestFile)), ...colocated])].sort(),
+    { rootInclude, isPackageDir: (dir) => existsSync(path.join(root, dir, 'package.json')) }
+  )
+  const explicit = useRelated
+    ? routed.rootFiles.filter((file) => colocated.includes(file))
+    : routed.rootFiles
   if (useRelated || explicit.length > 0) {
     const vitest = (selection) =>
       step(node, [
@@ -241,6 +270,45 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive 
           .filter((chunk) => chunk.length > 0)
           .map((chunk) => vitest(['run', ...chunk]))
       ]
+    })
+  }
+  for (const project of routed.projects) {
+    const name = `unit tests (${project.dir})`
+    const cli = findProjectVitest(root, project.dir)
+    if (cli === null) {
+      const install = `pnpm --dir ${installRootOf(root, project.dir)} install --frozen-lockfile`
+      tasks.push({
+        name,
+        steps: [],
+        failure: [
+          `${project.dir} dependencies are not installed, so these selected tests did not run:`,
+          ...project.files,
+          `Install them with \`${install}\` and rerun.`
+        ].join('\n')
+      })
+      continue
+    }
+    // No --passWithNoTests: each file was routed here, so a filter miss must fail.
+    tasks.push({
+      name,
+      steps: chunkForCommandLine(project.files).map((chunk) =>
+        step(
+          node,
+          [cli, 'run', ...chunk, `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`],
+          path.join(root, project.dir)
+        )
+      )
+    })
+  }
+  if (routed.unowned.length > 0) {
+    tasks.push({
+      name: 'unit tests (no runner)',
+      steps: [],
+      failure: [
+        'No test runner collects these selected tests, so they did not run:',
+        ...routed.unowned,
+        'See TEST_RUNNERS in config/scripts/ci/unit-selection/check-test-file-runners.mjs.'
+      ].join('\n')
     })
   }
   if (plan.staticAnalysis) {
@@ -315,11 +383,14 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive 
 
 async function runTask(task, { root, env, runProcess, stepTimeoutMs }) {
   const startedAt = performance.now()
+  if (task.failure) {
+    return { task, ok: false, output: task.failure, elapsed: seconds(startedAt) }
+  }
   let output = ''
-  for (const { program, args } of task.steps) {
+  for (const { program, args, cwd } of task.steps) {
     try {
       const result = await runProcess(
-        { program, args, cwd: root, env, timeoutMs: stepTimeoutMs || null },
+        { program, args, cwd: cwd ?? root, env, timeoutMs: stepTimeoutMs || null },
         'tail'
       )
       output += result.stdout + result.stderr
@@ -406,12 +477,18 @@ export async function main(root, argv) {
   const { resolvePinnedBunExecutable } =
     await import('../../tool-invocation/pinned-bun-executable.mjs')
   const bun = () => resolvePinnedBunExecutable(root, runProcessSync) ?? 'bun'
+  // Lazy: it loads vitest/config, which the no-tests and cached-pass paths never need.
+  const rootInclude =
+    plan.unitTests.related.length + plan.unitTests.colocated.length > 0
+      ? (await import('../../ci/unit-selection/dependency-graph/ci-unit-files.mjs')).UNIT_INCLUDE
+      : []
   const tasks = buildTasks(root, plan, {
     files,
     mergeBase,
     maxWorkers: options.maxWorkers,
     bun,
-    transitive: options.related
+    transitive: options.related,
+    rootInclude
   })
   console.log(
     `check:changed: ${files.length} changed file(s) since ${ref} (${mergeBase.slice(0, 10)}); running ${tasks.length} check(s).`

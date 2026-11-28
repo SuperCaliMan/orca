@@ -62,3 +62,35 @@ export function selectImportingTests(changed, candidates) {
 export function isUnitTestFile(file) {
   return UNIT_TEST_FILE.test(file)
 }
+
+/**
+ * Splits explicit test files between the root Vitest config and sub-project runners.
+ * Why: the root config collects only `rootInclude`; any other path given to it is a filter miss
+ * that `--passWithNoTests` turns into a silent pass, so mobile/ and cloud/ tests must run from
+ * their own package directory (the nearest ancestor with a package.json) with their own config.
+ */
+export function routeTestFiles(files, { rootInclude, isPackageDir }) {
+  const rootFiles = []
+  const projects = new Map()
+  const unowned = []
+  for (const file of files) {
+    if (rootInclude.some((glob) => path.posix.matchesGlob(file, glob))) {
+      rootFiles.push(file)
+      continue
+    }
+    let dir = path.posix.dirname(file)
+    while (dir !== '.' && !isPackageDir(dir)) {
+      dir = path.posix.dirname(dir)
+    }
+    if (dir === '.') {
+      unowned.push(file)
+      continue
+    }
+    projects.set(dir, [...(projects.get(dir) ?? []), path.posix.relative(dir, file)])
+  }
+  return {
+    rootFiles,
+    projects: [...projects].map(([dir, projectFiles]) => ({ dir, files: projectFiles })),
+    unowned
+  }
+}
