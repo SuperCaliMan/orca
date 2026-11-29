@@ -38,13 +38,33 @@ function canonical(file) {
   }
 }
 
-/** Selected files missing from Vitest's JSON report: the config filtered them out unrun. */
+/**
+ * Selected files missing from Vitest's JSON report: the config filtered them out unrun.
+ * Skip policy: a report entry proves Vitest collected the file, not that any test executed. A file
+ * whose suites are all `.skip`/`.todo` passes here, as it does on the root runner and in CI; skips
+ * are the author's explicit choice, and this guard catches only files the config never collects.
+ */
 export function findUnrunFiles(packageDirectory, files, report) {
   const ran = new Set((report.testResults ?? []).map((entry) => canonical(entry.name)))
   return files.filter((file) => !ran.has(canonical(path.join(packageDirectory, file))))
 }
 
-function main([packageDir, maxWorkers, ...files]) {
+// Why not shell:true: Node joins arguments unquoted for cmd.exe, so a path with `&`, `^`, `%` or
+// parentheses would be reinterpreted. process-host's quoting is the vetted cmd-shim path; this
+// Windows branch is not exercised by any test or CI run.
+async function spawnPnpm(pnpm, args, options) {
+  if (!pnpm.shell) {
+    return spawnSync(pnpm.command, [...pnpm.prefixArgs, ...args], options)
+  }
+  const { buildWindowsCmdShimCommandLine } = await import('@orca/process-host/windows-command-line')
+  return spawnSync(
+    process.env.ComSpec || 'cmd.exe',
+    [buildWindowsCmdShimCommandLine(pnpm.command, [...pnpm.prefixArgs, ...args])],
+    { ...options, windowsVerbatimArguments: true }
+  )
+}
+
+async function main([packageDir, maxWorkers, ...files]) {
   const root = process.cwd()
   const installRoot = installRootOf(root, packageDir)
   if (!hasOwnVitest(root, packageDir, installRoot)) {
@@ -59,13 +79,10 @@ function main([packageDir, maxWorkers, ...files]) {
   }
   const scratch = mkdtempSync(path.join(tmpdir(), 'orca-check-changed-tests-'))
   const report = path.join(scratch, 'results.json')
-  const pnpm = resolvePnpmCliInvocation()
-  const quote = (argument) => (pnpm.shell && /\s/.test(argument) ? `"${argument}"` : argument)
   try {
-    const result = spawnSync(
-      pnpm.command,
+    const result = await spawnPnpm(
+      resolvePnpmCliInvocation(),
       [
-        ...pnpm.prefixArgs,
         // Explicit: the pretest hooks are the prerequisites this script exists to keep.
         '--config.enable-pre-post-scripts=true',
         '--dir',
@@ -77,8 +94,8 @@ function main([packageDir, maxWorkers, ...files]) {
         '--reporter=default',
         '--reporter=json',
         `--outputFile=${report}`
-      ].map(quote),
-      { cwd: root, stdio: 'inherit', shell: pnpm.shell, windowsHide: true }
+      ],
+      { cwd: root, stdio: 'inherit', windowsHide: true }
     )
     if (result.error) {
       throw result.error
@@ -110,5 +127,5 @@ function main([packageDir, maxWorkers, ...files]) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = main(process.argv.slice(2))
+  process.exitCode = await main(process.argv.slice(2))
 }

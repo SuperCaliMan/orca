@@ -108,6 +108,26 @@ describe('planUnitTestRuns', () => {
     expect(runs.failures).toHaveLength(1)
     expect(runs.failures[0]).toMatch(/^git grep failed/)
   })
+
+  it('marks a sub-project whose pretest builds shared outputs as exclusive', async () => {
+    const runs = await planUnitTestRuns(
+      repoRoot,
+      {
+        unitTests: {
+          related: [],
+          colocated: [
+            'cloud/apps/relay/src/authentication/stale-if-error-jwks.test.ts',
+            'mobile/src/accounts/usage/usage-selectors.test.ts'
+          ]
+        }
+      },
+      false
+    )
+    expect(runs.projects.map(({ dir, exclusive }) => ({ dir, exclusive }))).toEqual([
+      { dir: 'cloud/apps/relay', exclusive: true },
+      { dir: 'mobile', exclusive: false }
+    ])
+  })
 })
 
 describe('selectImportingTests aliases', () => {
@@ -136,5 +156,20 @@ describe('findUnrunFiles', () => {
     expect(findUnrunFiles(directory, ['ran.test.ts', 'skipped.test.ts'], report)).toEqual([
       'skipped.test.ts'
     ])
+  })
+
+  it('counts a collected file whose suites are all skipped as run (skip policy)', () => {
+    directory = mkdtempSync(path.join(tmpdir(), 'check-changed-unrun-'))
+    writeFileSync(path.join(directory, 'all-skipped.test.ts'), '')
+    const report = {
+      testResults: [
+        {
+          name: path.join(directory, 'all-skipped.test.ts'),
+          status: 'passed',
+          assertionResults: [{ status: 'skipped' }]
+        }
+      ]
+    }
+    expect(findUnrunFiles(directory, ['all-skipped.test.ts'], report)).toEqual([])
   })
 })

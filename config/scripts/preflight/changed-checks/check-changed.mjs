@@ -20,8 +20,14 @@ import {
 import { planChangedChecks } from './check-changed-selection.mjs'
 import { resolveOxcCliInvocation } from '../../tool-invocation/oxc-cli-invocation.mjs'
 import { resolvePnpmCliInvocation } from '../../tool-invocation/pnpm-cli-invocation.mjs'
+import {
+  excerptOutput,
+  formatTaskFailure,
+  runScheduled,
+  runTask,
+  seconds
+} from './check-changed-task-runner.mjs'
 
-const OUTPUT_TAIL_LINES = 200
 const HEARTBEAT_MS = 60_000
 const DEFAULT_STEP_TIMEOUT_MINUTES = 30
 // Windows caps a command line near 32K characters; past this, lint the whole tree instead.
@@ -95,21 +101,6 @@ function resolveMergeBase(root, requested) {
   throw new Error('No base: fetch origin/main or pass --base=<ref>.')
 }
 
-function seconds(startedAt) {
-  return `${((performance.now() - startedAt) / 1000).toFixed(1)}s`
-}
-
-function tail(text) {
-  const lines = text.trimEnd().split(/\r?\n/)
-  if (lines.length <= OUTPUT_TAIL_LINES) {
-    return lines.join('\n')
-  }
-  return [
-    `… ${lines.length - OUTPUT_TAIL_LINES} earlier lines omitted`,
-    ...lines.slice(-OUTPUT_TAIL_LINES)
-  ].join('\n')
-}
-
 function fitsCommandLine(files) {
   return files.reduce((total, file) => total + file.length + 1, 0) <= MAX_PATH_ARGUMENT_CHARS
 }
@@ -175,6 +166,18 @@ function selectDirectTests(root, related, excludeGlobs = []) {
   return { tests: [...direct], error: null }
 }
 
+// Why: a pretest hook builds outputs in place (relay's compiles process-host's dist without its build
+// lock; cloud packages clean their dist first), and typecheck, ratchets and other tests read those
+// outputs. Such a sub-project runs alone after the parallel checks; an unreadable manifest counts.
+function hasPretestHook(root, packageDir) {
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(root, packageDir, 'package.json'), 'utf8'))
+    return Boolean(manifest.scripts?.pretest)
+  } catch {
+    return true
+  }
+}
+
 // Lazy imports: vitest/config, and the TypeScript-backed runner inventory only for tests outside
 // the root config, load only when tests are planned.
 export async function planUnitTestRuns(root, plan, transitive) {
@@ -221,7 +224,10 @@ export async function planUnitTestRuns(root, plan, transitive) {
     rootFiles: useRelated
       ? routed.rootFiles.filter((file) => colocated.includes(file))
       : routed.rootFiles,
-    projects: routed.projects,
+    projects: routed.projects.map((project) => ({
+      ...project,
+      exclusive: hasPretestHook(root, project.dir)
+    })),
     failures
   }
 }
@@ -237,17 +243,19 @@ function buildWorkspacePackages(root, env) {
     windowsHide: true
   })
   if (result.status !== 0) {
-    console.error(tail(`${result.stdout ?? ''}${result.stderr ?? result.error?.message ?? ''}`))
+    console.error(
+      excerptOutput(`${result.stdout ?? ''}${result.stderr ?? result.error?.message ?? ''}`)
+    )
     throw new Error('pnpm run build:packages failed.')
   }
 }
 
-function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unitRuns }) {
+export function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unitRuns }) {
   const node = process.execPath
   const oxlint = resolveOxcCliInvocation('oxlint', 'oxlint', root)
   const oxfmt = resolveOxcCliInvocation('oxfmt', 'oxfmt', root)
   const existing = files.filter((file) => existsSync(path.join(root, file)))
-  const step = (program, args) => ({ program, args })
+  const step = (program, args, label) => ({ program, args, label })
   const tasks = []
 
   if (plan.typecheckProjects.length > 0) {
@@ -266,57 +274,85 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unitRuns })
   if (unitRuns) {
     const workers = `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`
     const { related, useRelated, rootFiles, projects, failures } = unitRuns
-    const vitest = (selection) =>
-      step(node, [
-        'config/scripts/test-runtime/execution-policy/run-vitest.mjs',
-        ...selection,
-        '--config',
-        'config/vitest.config.ts',
-        '--passWithNoTests',
-        workers
-      ])
-    const rootSteps =
+    const vitest = (selection, label) =>
+      step(
+        node,
+        [
+          'config/scripts/test-runtime/execution-policy/run-vitest.mjs',
+          ...selection,
+          '--config',
+          'config/vitest.config.ts',
+          '--passWithNoTests',
+          workers
+        ],
+        label
+      )
+    // A group stops at its first failure, so a failed prerequisite never runs its dependents;
+    // independent groups still run, so a root failure cannot hide sub-project results.
+    const rootGroup =
       useRelated || rootFiles.length > 0
         ? [
-            step(node, [
-              'config/scripts/native-build/node-addons/ensure-native-runtime.mjs',
-              '--runtime=node'
-            ]),
+            step(
+              node,
+              [
+                'config/scripts/native-build/node-addons/ensure-native-runtime.mjs',
+                '--runtime=node'
+              ],
+              'native runtime'
+            ),
             ...(useRelated
               ? [
                   vitest(
                     fitsCommandLine(related)
                       ? ['related', '--run', ...related]
-                      : ['run', `--changed=${mergeBase}`]
+                      : ['run', `--changed=${mergeBase}`],
+                    'root vitest (related)'
                   )
                 ]
               : []),
             ...chunkForCommandLine(rootFiles)
               .filter((chunk) => chunk.length > 0)
-              .map((chunk) => vitest(['run', ...chunk]))
+              .map((chunk) => vitest(['run', ...chunk], 'root vitest'))
           ]
         : []
-    const projectSteps = projects.flatMap((project) =>
-      chunkForCommandLine(project.files).map((chunk) =>
-        step(node, [
-          'config/scripts/preflight/changed-checks/run-sub-project-tests.mjs',
-          project.dir,
-          workers,
-          ...chunk
+    const projectGroups = (selected) =>
+      selected.flatMap((project) =>
+        chunkForCommandLine(project.files).map((chunk) => [
+          step(
+            node,
+            [
+              'config/scripts/preflight/changed-checks/run-sub-project-tests.mjs',
+              project.dir,
+              workers,
+              ...chunk
+            ],
+            `${project.dir} tests`
+          )
         ])
       )
-    )
-    const steps = [...rootSteps, ...projectSteps, ...failures.map((failure) => ({ failure }))]
-    if (steps.length > 0) {
-      // One task whose Vitest runs never overlap, so the worker cap bounds them all; runAll keeps
-      // a root failure from hiding sub-project results.
+    const shared = projects.filter((project) => !project.exclusive)
+    const exclusive = projects.filter((project) => project.exclusive)
+    const groups = [
+      ...(rootGroup.length > 0 ? [rootGroup] : []),
+      ...projectGroups(shared),
+      ...failures.map((failure) => [{ failure, label: 'test selection' }])
+    ]
+    // Vitest runs never overlap: these are steps of one task, and exclusive tasks start only after
+    // every other task has finished, so the worker cap bounds them all.
+    if (groups.length > 0) {
       tasks.push({
         name: [
           useRelated ? 'unit tests (related)' : 'unit tests',
-          ...projects.map((project) => project.dir)
+          ...shared.map((project) => project.dir)
         ].join(' + '),
-        steps,
-        runAll: true
+        groups
+      })
+    }
+    if (exclusive.length > 0) {
+      tasks.push({
+        name: `${exclusive.map((project) => project.dir).join(' + ')} tests`,
+        groups: projectGroups(exclusive),
+        exclusive: true
       })
     }
   }
@@ -388,50 +424,6 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unitRuns })
     })
   }
   return tasks
-}
-
-async function runTask(task, { root, env, runProcess, stepTimeoutMs }) {
-  const startedAt = performance.now()
-  let output = ''
-  let ok = true
-  for (const { program, args, failure } of task.steps) {
-    if (failure) {
-      output += `${failure}\n`
-      ok = false
-    } else {
-      try {
-        const result = await runProcess(
-          { program, args, cwd: root, env, timeoutMs: stepTimeoutMs || null },
-          'tail'
-        )
-        output += result.stdout + result.stderr
-        if (result.timedOut) {
-          output += `\nTimed out after ${stepTimeoutMs / 60_000} min; pass --timeout=<minutes> to extend.`
-        }
-        ok &&= result.code === 0 && !result.timedOut
-      } catch (error) {
-        output += `${error.message ?? error}\n`
-        ok = false
-      }
-    }
-    if (!ok && !task.runAll) {
-      break
-    }
-  }
-  return { task, ok, output, elapsed: seconds(startedAt) }
-}
-
-async function runPool(tasks, concurrency, run) {
-  const results = []
-  let next = 0
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, tasks.length) }, async () => {
-      while (next < tasks.length) {
-        results.push(await run(tasks[next++]))
-      }
-    })
-  )
-  return results
 }
 
 export async function main(root, argv) {
@@ -506,7 +498,7 @@ export async function main(root, argv) {
     console.log(`… ${seconds(startedAt)} elapsed; running: ${active.join(', ')}`)
   }, HEARTBEAT_MS)
   heartbeat.unref()
-  const results = await runPool(tasks, concurrency, async (task) => {
+  const results = await runScheduled(tasks, concurrency, async (task) => {
     running.set(task.name, performance.now())
     const result = await runTask(task, {
       root,
@@ -518,7 +510,7 @@ export async function main(root, argv) {
     if (result.ok) {
       console.log(`✓ ${task.name} (${result.elapsed})`)
     } else {
-      console.error(`\n✗ ${task.name} (${result.elapsed})\n${tail(result.output)}`)
+      console.error(`\n✗ ${task.name} (${result.elapsed})\n${formatTaskFailure(result)}`)
     }
     return result
   }).finally(() => clearInterval(heartbeat))
