@@ -7,9 +7,17 @@ const UNIT_TEST_FILE = /\.test\.[cm]?[jt]sx?$/
 const SCRIPT_EXTENSION = /\.[cm]?[jt]sx?$/
 const SPECIFIER =
   /(?:from|import|require|mock|importActual|importOriginal|doMock)\s*\(?\s*['"]([^'"\n]+)['"]/g
+// [test path prefix, alias, target]; first match wins. Mobile's come from mobile/vitest.config.ts
+// and mobile/tsconfig.json, where `@/` is mobile/src rather than the renderer.
+// Scope: relative and aliased specifiers only. Bare package names (`@orca-cloud/*`,
+// `@orca/process-host`) name a package entry, not a changed module, so tests reaching a change
+// through one are left to CI's full suites, as transitive importers already are.
 const ALIASES = [
-  ['@renderer/', 'src/renderer/src/'],
-  ['@/', 'src/renderer/src/']
+  ['mobile/', '@orca/test-host/', 'src/'],
+  ['mobile/', '@orca/test-mobile/', 'mobile/src/'],
+  ['mobile/', '@/', 'mobile/src/'],
+  ['', '@renderer/', 'src/renderer/src/'],
+  ['', '@/', 'src/renderer/src/']
 ]
 
 function moduleKey(file) {
@@ -35,8 +43,8 @@ function resolveSpecifier(testFile, specifier) {
   if (specifier.startsWith('.')) {
     return moduleKey(path.posix.normalize(path.posix.join(path.posix.dirname(testFile), specifier)))
   }
-  for (const [alias, target] of ALIASES) {
-    if (specifier.startsWith(alias)) {
+  for (const [scope, alias, target] of ALIASES) {
+    if (testFile.startsWith(scope) && specifier.startsWith(alias)) {
       return moduleKey(target + specifier.slice(alias.length))
     }
   }
@@ -64,12 +72,12 @@ export function isUnitTestFile(file) {
 }
 
 /**
- * Splits explicit test files between the root Vitest config and sub-project runners.
+ * Splits explicit test files between the root Vitest config and the sub-project runners.
  * Why: the root config collects only `rootInclude`; any other path given to it is a filter miss
- * that `--passWithNoTests` turns into a silent pass, so mobile/ and cloud/ tests must run from
- * their own package directory (the nearest ancestor with a package.json) with their own config.
+ * that `--passWithNoTests` turns into a silent pass. A file goes to the runner whose globs collect
+ * it (TEST_RUNNERS in check-test-file-runners.mjs), never to whichever package merely encloses it.
  */
-export function routeTestFiles(files, { rootInclude, isPackageDir }) {
+export function routeTestFiles(files, { rootInclude, runners = [] }) {
   const rootFiles = []
   const projects = new Map()
   const unowned = []
@@ -78,15 +86,13 @@ export function routeTestFiles(files, { rootInclude, isPackageDir }) {
       rootFiles.push(file)
       continue
     }
-    let dir = path.posix.dirname(file)
-    while (dir !== '.' && !isPackageDir(dir)) {
-      dir = path.posix.dirname(dir)
-    }
-    if (dir === '.') {
+    const runner = runners.find((candidate) => candidate.collects(file))
+    if (!runner) {
       unowned.push(file)
       continue
     }
-    projects.set(dir, [...(projects.get(dir) ?? []), path.posix.relative(dir, file)])
+    const relative = path.posix.relative(runner.packageDir, file)
+    projects.set(runner.packageDir, [...(projects.get(runner.packageDir) ?? []), relative])
   }
   return {
     rootFiles,

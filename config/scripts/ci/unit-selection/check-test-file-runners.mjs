@@ -15,6 +15,7 @@ const VITEST_DEFAULT_INCLUDE = '**/*.{test,spec}.?(c|m)[jt]s?(x)'
 const TEST_FILE_NAME = /\.(?:test|spec|e2e|bench)\.[cm]?[jt]sx?$/
 
 // Mirror literals must appear in runner sources; list manual rows each run so their lack of CI remains visible.
+// packageDir: check:changed runs that directory's `test` script for selected files the row collects.
 const NON_UNIT_TEST_RUNNERS = [
   {
     name: 'Playwright e2e',
@@ -57,6 +58,7 @@ const NON_UNIT_TEST_RUNNERS = [
   },
   {
     name: 'mobile',
+    packageDir: 'mobile',
     include: ['mobile/src/**/*.test.ts', 'mobile/src/**/*.test.tsx', 'mobile/scripts/**/*.test.ts'],
     sources: ['mobile/vitest.config.ts'],
     mirrors: [
@@ -66,12 +68,14 @@ const NON_UNIT_TEST_RUNNERS = [
   },
   ...['push', 'relay'].map((app) => ({
     name: `cloud ${app}`,
+    packageDir: `cloud/apps/${app}`,
     include: [`cloud/apps/${app}/src/**/*.test.ts`],
     sources: [`cloud/apps/${app}/vitest.config.ts`],
     mirrors: ["include: ['src/**/*.test.ts']"]
   })),
   ...['relay-edge', 'connector-wake'].map((app) => ({
     name: `cloud ${app}`,
+    packageDir: `cloud/apps/${app}`,
     include: [`cloud/apps/${app}/test/**/*.test.ts`],
     sources: [`cloud/apps/${app}/vitest.config.ts`],
     mirrors: ["include: ['test/**/*.test.ts']"]
@@ -85,6 +89,7 @@ const NON_UNIT_TEST_RUNNERS = [
     'cloud/packages/relay-contract'
   ].map((dir) => ({
     name: dir,
+    packageDir: dir,
     include: [`${dir}/${VITEST_DEFAULT_INCLUDE}`],
     sources: [`${dir}/package.json`],
     mirrors: ['vitest run']
@@ -138,7 +143,7 @@ export function findRunnerDrift(runners, readSource) {
   return problems
 }
 
-function collects({ include, within = include, exclude = [] }, file) {
+export function collects({ include, within = include, exclude = [] }, file) {
   const matches = (glob) => path.matchesGlob(file, glob)
   return include.some(matches) && within.some(matches) && !exclude.some(matches)
 }

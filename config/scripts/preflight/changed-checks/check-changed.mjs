@@ -129,11 +129,12 @@ function chunkForCommandLine(files) {
 }
 
 // Changed tests plus tests that import a changed module; transitive fan-out stays with CI.
-function selectDirectTests(root, related) {
+// `tests` is null when git grep fails; `excludeGlobs` narrows the scan (--related skips root tests).
+function selectDirectTests(root, related, excludeGlobs = []) {
   const direct = new Set(related.filter(isUnitTestFile))
   const sources = related.filter((file) => !isUnitTestFile(file))
   if (sources.length === 0) {
-    return [...direct]
+    return { tests: [...direct], error: null }
   }
   const grep = spawnSync(
     'git',
@@ -152,13 +153,17 @@ function selectDirectTests(root, related) {
       '*.test.js',
       '*.test.mjs',
       '*.test.cjs',
-      '*.test.jsx'
+      '*.test.jsx',
+      ...excludeGlobs.map((glob) => `:(glob,exclude)${glob}`)
     ],
     { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
   )
   // Why: status 1 means no match; anything else is a grep failure, so fall back to the import graph.
   if (grep.status !== 0 && grep.status !== 1) {
-    return null
+    return {
+      tests: null,
+      error: (grep.stderr || grep.error?.message || `git grep exited ${grep.status}`).trim()
+    }
   }
   const candidates = (grep.stdout ?? '')
     .split('\0')
@@ -167,28 +172,58 @@ function selectDirectTests(root, related) {
   for (const file of selectImportingTests(sources, candidates)) {
     direct.add(file)
   }
-  return [...direct]
+  return { tests: [...direct], error: null }
 }
 
-// The sub-project's own Vitest, not the root's: a missing install must fail, not borrow root deps.
-function findProjectVitest(root, dir) {
-  for (let current = dir; current !== '.'; current = path.posix.dirname(current)) {
-    const manifest = path.join(root, current, 'node_modules', 'vitest', 'package.json')
-    if (existsSync(manifest)) {
-      const { bin } = JSON.parse(readFileSync(manifest, 'utf8'))
-      return path.join(path.dirname(manifest), typeof bin === 'string' ? bin : bin.vitest)
-    }
+// Lazy imports: vitest/config, and the TypeScript-backed runner inventory only for tests outside
+// the root config, load only when tests are planned.
+export async function planUnitTestRuns(root, plan, transitive) {
+  const related = plan.unitTests.related.filter((file) => existsSync(path.join(root, file)))
+  const colocated = plan.unitTests.colocated.filter((file) => existsSync(path.join(root, file)))
+  if (related.length + colocated.length === 0) {
+    return null
   }
-  return null
-}
-
-function installRootOf(root, dir) {
-  for (let current = dir; current !== '.'; current = path.posix.dirname(current)) {
-    if (existsSync(path.join(root, current, 'pnpm-lock.yaml'))) {
-      return current
-    }
+  const { UNIT_INCLUDE } =
+    await import('../../ci/unit-selection/dependency-graph/ci-unit-files.mjs')
+  // --related leaves root tests to Vitest's graph, which never reaches sub-project tests.
+  const selection = selectDirectTests(root, related, transitive ? UNIT_INCLUDE : [])
+  const useRelated = (transitive || selection.tests === null) && related.length > 0
+  const candidates = [
+    ...new Set([...(selection.tests ?? related.filter(isUnitTestFile)), ...colocated])
+  ].sort()
+  let routed = routeTestFiles(candidates, { rootInclude: UNIT_INCLUDE })
+  if (routed.unowned.length > 0) {
+    const { TEST_RUNNERS, collects } =
+      await import('../../ci/unit-selection/check-test-file-runners.mjs')
+    const runners = TEST_RUNNERS.filter((runner) => runner.packageDir).map((runner) => ({
+      packageDir: runner.packageDir,
+      collects: (file) => collects(runner, file)
+    }))
+    routed = routeTestFiles(candidates, { rootInclude: UNIT_INCLUDE, runners })
   }
-  return dir
+  const failures = []
+  if (selection.error !== null) {
+    failures.push(
+      `git grep failed, so no test outside the root config that imports a changed file was selected:\n${selection.error}`
+    )
+  }
+  if (routed.unowned.length > 0) {
+    failures.push(
+      [
+        'check:changed cannot run these selected tests: no TEST_RUNNERS row with a packageDir (config/scripts/ci/unit-selection/check-test-file-runners.mjs) collects them, so they did not run:',
+        ...routed.unowned
+      ].join('\n')
+    )
+  }
+  return {
+    related,
+    useRelated,
+    rootFiles: useRelated
+      ? routed.rootFiles.filter((file) => colocated.includes(file))
+      : routed.rootFiles,
+    projects: routed.projects,
+    failures
+  }
 }
 
 // Why before importing @orca/process-host: its dist is what this builds, and a cache hit skips both.
@@ -207,12 +242,12 @@ function buildWorkspacePackages(root, env) {
   }
 }
 
-function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive, rootInclude }) {
+function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unitRuns }) {
   const node = process.execPath
   const oxlint = resolveOxcCliInvocation('oxlint', 'oxlint', root)
   const oxfmt = resolveOxcCliInvocation('oxfmt', 'oxfmt', root)
   const existing = files.filter((file) => existsSync(path.join(root, file)))
-  const step = (program, args, cwd) => ({ program, args, cwd })
+  const step = (program, args) => ({ program, args })
   const tasks = []
 
   if (plan.typecheckProjects.length > 0) {
@@ -228,19 +263,9 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive,
       ]
     })
   }
-  const related = plan.unitTests.related.filter((file) => existsSync(path.join(root, file)))
-  const colocated = plan.unitTests.colocated.filter((file) => existsSync(path.join(root, file)))
-  const direct = selectDirectTests(root, related)
-  const useRelated = (transitive || direct === null) && related.length > 0
-  // Sub-project tests run one hop even under --related: the root config's graph never reaches them.
-  const routed = routeTestFiles(
-    [...new Set([...(direct ?? related.filter(isUnitTestFile)), ...colocated])].sort(),
-    { rootInclude, isPackageDir: (dir) => existsSync(path.join(root, dir, 'package.json')) }
-  )
-  const explicit = useRelated
-    ? routed.rootFiles.filter((file) => colocated.includes(file))
-    : routed.rootFiles
-  if (useRelated || explicit.length > 0) {
+  if (unitRuns) {
+    const workers = `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`
+    const { related, useRelated, rootFiles, projects, failures } = unitRuns
     const vitest = (selection) =>
       step(node, [
         'config/scripts/test-runtime/execution-policy/run-vitest.mjs',
@@ -248,68 +273,52 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive,
         '--config',
         'config/vitest.config.ts',
         '--passWithNoTests',
-        `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`
+        workers
       ])
-    tasks.push({
-      name: useRelated ? 'unit tests (related)' : 'unit tests',
-      steps: [
+    const rootSteps =
+      useRelated || rootFiles.length > 0
+        ? [
+            step(node, [
+              'config/scripts/native-build/node-addons/ensure-native-runtime.mjs',
+              '--runtime=node'
+            ]),
+            ...(useRelated
+              ? [
+                  vitest(
+                    fitsCommandLine(related)
+                      ? ['related', '--run', ...related]
+                      : ['run', `--changed=${mergeBase}`]
+                  )
+                ]
+              : []),
+            ...chunkForCommandLine(rootFiles)
+              .filter((chunk) => chunk.length > 0)
+              .map((chunk) => vitest(['run', ...chunk]))
+          ]
+        : []
+    const projectSteps = projects.flatMap((project) =>
+      chunkForCommandLine(project.files).map((chunk) =>
         step(node, [
-          'config/scripts/native-build/node-addons/ensure-native-runtime.mjs',
-          '--runtime=node'
-        ]),
-        ...(useRelated
-          ? [
-              vitest(
-                fitsCommandLine(related)
-                  ? ['related', '--run', ...related]
-                  : ['run', `--changed=${mergeBase}`]
-              )
-            ]
-          : []),
-        ...chunkForCommandLine(explicit)
-          .filter((chunk) => chunk.length > 0)
-          .map((chunk) => vitest(['run', ...chunk]))
-      ]
-    })
-  }
-  for (const project of routed.projects) {
-    const name = `unit tests (${project.dir})`
-    const cli = findProjectVitest(root, project.dir)
-    if (cli === null) {
-      const install = `pnpm --dir ${installRootOf(root, project.dir)} install --frozen-lockfile`
-      tasks.push({
-        name,
-        steps: [],
-        failure: [
-          `${project.dir} dependencies are not installed, so these selected tests did not run:`,
-          ...project.files,
-          `Install them with \`${install}\` and rerun.`
-        ].join('\n')
-      })
-      continue
-    }
-    // No --passWithNoTests: each file was routed here, so a filter miss must fail.
-    tasks.push({
-      name,
-      steps: chunkForCommandLine(project.files).map((chunk) =>
-        step(
-          node,
-          [cli, 'run', ...chunk, `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`],
-          path.join(root, project.dir)
-        )
+          'config/scripts/preflight/changed-checks/run-sub-project-tests.mjs',
+          project.dir,
+          workers,
+          ...chunk
+        ])
       )
-    })
-  }
-  if (routed.unowned.length > 0) {
-    tasks.push({
-      name: 'unit tests (no runner)',
-      steps: [],
-      failure: [
-        'No test runner collects these selected tests, so they did not run:',
-        ...routed.unowned,
-        'See TEST_RUNNERS in config/scripts/ci/unit-selection/check-test-file-runners.mjs.'
-      ].join('\n')
-    })
+    )
+    const steps = [...rootSteps, ...projectSteps, ...failures.map((failure) => ({ failure }))]
+    if (steps.length > 0) {
+      // One task whose Vitest runs never overlap, so the worker cap bounds them all; runAll keeps
+      // a root failure from hiding sub-project results.
+      tasks.push({
+        name: [
+          useRelated ? 'unit tests (related)' : 'unit tests',
+          ...projects.map((project) => project.dir)
+        ].join(' + '),
+        steps,
+        runAll: true
+      })
+    }
   }
   if (plan.staticAnalysis) {
     tasks.push({
@@ -383,33 +392,33 @@ function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, transitive,
 
 async function runTask(task, { root, env, runProcess, stepTimeoutMs }) {
   const startedAt = performance.now()
-  if (task.failure) {
-    return { task, ok: false, output: task.failure, elapsed: seconds(startedAt) }
-  }
   let output = ''
-  for (const { program, args, cwd } of task.steps) {
-    try {
-      const result = await runProcess(
-        { program, args, cwd: cwd ?? root, env, timeoutMs: stepTimeoutMs || null },
-        'tail'
-      )
-      output += result.stdout + result.stderr
-      if (result.timedOut) {
-        output += `\nTimed out after ${stepTimeoutMs / 60_000} min; pass --timeout=<minutes> to extend.`
-      }
-      if (result.code !== 0 || result.timedOut) {
-        return { task, ok: false, output, elapsed: seconds(startedAt) }
-      }
-    } catch (error) {
-      return {
-        task,
-        ok: false,
-        output: `${output}${error.message ?? error}`,
-        elapsed: seconds(startedAt)
+  let ok = true
+  for (const { program, args, failure } of task.steps) {
+    if (failure) {
+      output += `${failure}\n`
+      ok = false
+    } else {
+      try {
+        const result = await runProcess(
+          { program, args, cwd: root, env, timeoutMs: stepTimeoutMs || null },
+          'tail'
+        )
+        output += result.stdout + result.stderr
+        if (result.timedOut) {
+          output += `\nTimed out after ${stepTimeoutMs / 60_000} min; pass --timeout=<minutes> to extend.`
+        }
+        ok &&= result.code === 0 && !result.timedOut
+      } catch (error) {
+        output += `${error.message ?? error}\n`
+        ok = false
       }
     }
+    if (!ok && !task.runAll) {
+      break
+    }
   }
-  return { task, ok: true, output, elapsed: seconds(startedAt) }
+  return { task, ok, output, elapsed: seconds(startedAt) }
 }
 
 async function runPool(tasks, concurrency, run) {
@@ -477,18 +486,12 @@ export async function main(root, argv) {
   const { resolvePinnedBunExecutable } =
     await import('../../tool-invocation/pinned-bun-executable.mjs')
   const bun = () => resolvePinnedBunExecutable(root, runProcessSync) ?? 'bun'
-  // Lazy: it loads vitest/config, which the no-tests and cached-pass paths never need.
-  const rootInclude =
-    plan.unitTests.related.length + plan.unitTests.colocated.length > 0
-      ? (await import('../../ci/unit-selection/dependency-graph/ci-unit-files.mjs')).UNIT_INCLUDE
-      : []
   const tasks = buildTasks(root, plan, {
     files,
     mergeBase,
     maxWorkers: options.maxWorkers,
     bun,
-    transitive: options.related,
-    rootInclude
+    unitRuns: await planUnitTestRuns(root, plan, options.related)
   })
   console.log(
     `check:changed: ${files.length} changed file(s) since ${ref} (${mergeBase.slice(0, 10)}); running ${tasks.length} check(s).`
