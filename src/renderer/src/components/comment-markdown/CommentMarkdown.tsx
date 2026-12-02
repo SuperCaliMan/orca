@@ -34,6 +34,7 @@ import { CommentMarkdownBlockLineContext } from './comment-markdown-code-rendere
 import { MARKDOWN_CLOSING_FENCE, remarkMarkdownClosingFence } from './comment-markdown-code-fence'
 import { htmlRendersAsText, remarkUnknownHtmlAsText } from './comment-markdown-unknown-html-as-text'
 import { CommentMarkdownWords } from './CommentMarkdownWords'
+import { rehypeTaskCheckboxGap } from './markdown-text-direction'
 import {
   MemoizedMarkdown,
   useMarkdownBlocks,
@@ -76,7 +77,11 @@ const unknownHtmlRendersAsText = (html: string): boolean =>
   htmlRendersAsText(html, commentMarkdownAllowedTagNames)
 
 // GitHub comments use raw HTML; parse it then sanitize before rendering.
-const rehypePlugins: MarkdownPlugins = [rehypeRaw, [rehypeSanitize, commentMarkdownSanitizeSchema]]
+const rehypePlugins: MarkdownPlugins = [
+  rehypeRaw,
+  [rehypeSanitize, commentMarkdownSanitizeSchema],
+  rehypeTaskCheckboxGap
+]
 
 /** Keep extensions stable per surface; new objects rebuild components and remount their contents. */
 export type CommentMarkdownExtension = {
@@ -100,7 +105,11 @@ function extensionRehypePlugins(
   if (trackCodeFences) {
     attributes.code = [...(attributes.code ?? []), MARKDOWN_CLOSING_FENCE]
   }
-  return [rehypeRaw, [rehypeSanitize, { ...commentMarkdownSanitizeSchema, attributes }]]
+  return [
+    rehypeRaw,
+    [rehypeSanitize, { ...commentMarkdownSanitizeSchema, attributes }],
+    rehypeTaskCheckboxGap
+  ]
 }
 
 type CommentMarkdownProps = React.ComponentPropsWithoutRef<'div'> & {
