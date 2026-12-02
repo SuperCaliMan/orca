@@ -109,7 +109,7 @@ describe('planUnitTestRuns', () => {
     expect(runs.failures[0]).toMatch(/^git grep failed/)
   })
 
-  it('marks a sub-project whose pretest builds shared outputs as exclusive', async () => {
+  it('marks a sub-project whose tests build shared outputs, by hook or inline, as exclusive', async () => {
     const runs = await planUnitTestRuns(
       repoRoot,
       {
@@ -117,6 +117,8 @@ describe('planUnitTestRuns', () => {
           related: [],
           colocated: [
             'cloud/apps/relay/src/authentication/stale-if-error-jwks.test.ts',
+            'cloud/packages/postgres-schema/src/schema-lock-target.test.ts',
+            'cloud/packages/relay-contract/src/contract.test.ts',
             'mobile/src/accounts/usage/usage-selectors.test.ts'
           ]
         }
@@ -125,8 +127,23 @@ describe('planUnitTestRuns', () => {
     )
     expect(runs.projects.map(({ dir, exclusive }) => ({ dir, exclusive }))).toEqual([
       { dir: 'cloud/apps/relay', exclusive: true },
+      { dir: 'cloud/packages/postgres-schema', exclusive: true },
+      { dir: 'cloud/packages/relay-contract', exclusive: false },
       { dir: 'mobile', exclusive: false }
     ])
+  })
+})
+
+describe('test wrapper selection', () => {
+  it("runs relay's whole suite when its test wrapper changes, instead of selecting nothing", async () => {
+    const runs = await planUnitTestRuns(
+      repoRoot,
+      { unitTests: { related: ['cloud/dev/scripts/run-relay-tests.mjs'], colocated: [] } },
+      false
+    )
+    expect(runs.failures).toEqual([])
+    expect(runs.rootFiles).toEqual([])
+    expect(runs.projects).toEqual([{ dir: 'cloud/apps/relay', files: [], exclusive: true }])
   })
 })
 

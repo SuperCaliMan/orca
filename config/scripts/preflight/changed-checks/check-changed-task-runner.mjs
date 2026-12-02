@@ -74,6 +74,7 @@ async function runStep({ program, args, failure }, { root, env, runProcess, step
   }
 }
 
+// A failed step skips the rest of its group unless it is `independent`: no later step needs it.
 export async function runTask(task, context) {
   const startedAt = performance.now()
   const failures = []
@@ -81,8 +82,11 @@ export async function runTask(task, context) {
   for (const group of task.groups ?? [task.steps]) {
     for (const [index, current] of group.entries()) {
       const output = await runStep(current, context)
-      if (output !== null) {
-        failures.push({ label: stepLabel(current), output })
+      if (output === null) {
+        continue
+      }
+      failures.push({ label: stepLabel(current), output })
+      if (!current.independent) {
         skipped.push(...group.slice(index + 1).map(stepLabel))
         break
       }

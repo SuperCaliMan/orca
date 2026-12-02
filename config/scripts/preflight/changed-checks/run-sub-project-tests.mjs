@@ -1,4 +1,5 @@
-// check:changed step: run a sub-project's own `test` script on selected files, then prove each ran.
+// check:changed step: run a sub-project's own `test` script on selected files (none: the whole
+// suite), then prove each ran.
 // Why the script, not Vitest directly: cloud `pretest` hooks build the dist its tests import, and
 // relay's wrapper gives each run its own scratch directories.
 import { spawnSync } from 'node:child_process'
@@ -71,7 +72,7 @@ async function main([packageDir, maxWorkers, ...files]) {
     console.error(
       [
         `${packageDir} dependencies are not installed, so these selected tests did not run:`,
-        ...files,
+        ...(files.length > 0 ? files : ['(the whole suite)']),
         `Install them with \`pnpm --dir ${installRoot} install --frozen-lockfile\` and rerun.`
       ].join('\n')
     )
@@ -109,11 +110,13 @@ async function main([packageDir, maxWorkers, ...files]) {
       )
       return 1
     }
-    const unrun = findUnrunFiles(
-      path.join(root, packageDir),
-      files,
-      JSON.parse(readFileSync(report, 'utf8'))
-    )
+    const results = JSON.parse(readFileSync(report, 'utf8'))
+    // No files means the whole suite (its test wrapper changed), so it must have run something.
+    if (files.length === 0 && (results.testResults ?? []).length === 0) {
+      console.error(`${packageDir} tests ran no test file.`)
+      return 1
+    }
+    const unrun = findUnrunFiles(path.join(root, packageDir), files, results)
     if (unrun.length > 0) {
       console.error(
         [`${packageDir}'s test config does not collect these selected tests:`, ...unrun].join('\n')

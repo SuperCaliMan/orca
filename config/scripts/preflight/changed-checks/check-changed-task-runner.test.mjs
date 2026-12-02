@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildTasks } from './check-changed.mjs'
+import { buildTasks, commandLineLength } from './check-changed.mjs'
 import {
   excerptOutput,
   formatTaskFailure,
@@ -113,6 +113,52 @@ describe('buildTasks unit tests', () => {
       ['mobile tests'],
       ['test selection']
     ])
+  })
+
+  it('runs every root Vitest chunk after an earlier chunk fails', async () => {
+    const rootFiles = Array.from(
+      { length: 1_000 },
+      (_, index) => `src/shared/feature-area-${index}/module-under-change.test.ts`
+    )
+    const [task] = unitTasks({ ...unitRuns, rootFiles, projects: [], failures: [] })
+    const chunks = []
+    const result = await runTask(task, {
+      root: repoRoot,
+      env: {},
+      stepTimeoutMs: 0,
+      runProcess: async ({ args }) => {
+        const files = args.filter((arg) => rootFiles.includes(arg))
+        if (files.length > 0) {
+          chunks.push(files)
+        }
+        const failed = files.includes(rootFiles[0])
+        return { code: failed ? 1 : 0, stdout: failed ? 'x\n' : '', stderr: '', timedOut: false }
+      }
+    })
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.flat()).toEqual(rootFiles)
+    expect(result.failures).toHaveLength(1)
+    expect(result.skipped).toEqual([])
+  })
+
+  it('keeps each sub-project chunk inside the 8,191-character cmd.exe line', () => {
+    const files = Array.from(
+      { length: 300 },
+      (_, index) => `src/feature-${index}/behaviour.test.ts`
+    )
+    const [task] = unitTasks({
+      ...unitRuns,
+      rootFiles: [],
+      projects: [{ dir: 'cloud/apps/relay', files, exclusive: true }],
+      failures: []
+    })
+    const chunks = task.groups.flat().map((entry) => entry.args.slice(3))
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.flat()).toEqual(files)
+    for (const chunk of chunks) {
+      // 2,000 left for cmd, pnpm and the script text, Vitest flags and the report path.
+      expect(commandLineLength(chunk) + 2_000).toBeLessThanOrEqual(8_191)
+    }
   })
 
   it('moves a sub-project with a pretest hook into an exclusive task', () => {

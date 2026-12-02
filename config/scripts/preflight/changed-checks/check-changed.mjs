@@ -15,7 +15,9 @@ import {
   importerPattern,
   isUnitTestFile,
   routeTestFiles,
-  selectImportingTests
+  selectImportingTests,
+  testScriptEntries,
+  wrapperPattern
 } from './check-changed-direct-tests.mjs'
 import { planChangedChecks } from './check-changed-selection.mjs'
 import { resolveOxcCliInvocation } from '../../tool-invocation/oxc-cli-invocation.mjs'
@@ -32,6 +34,9 @@ const HEARTBEAT_MS = 60_000
 const DEFAULT_STEP_TIMEOUT_MINUTES = 30
 // Windows caps a command line near 32K characters; past this, lint the whole tree instead.
 const MAX_PATH_ARGUMENT_CHARS = 24_000
+// Sub-project files pass through cmd.exe on Windows (pnpm's shim and its script shell), which caps a
+// line at 8,191 characters; the rest leaves room for the script text, pnpm flags and report path.
+const MAX_SHELL_PATH_ARGUMENT_CHARS = 6_000
 // Concurrent agents each run this gate; automatic Vitest sizing per run overloaded shared hosts.
 const DEFAULT_VITEST_MAX_WORKERS = '2'
 const LINTABLE = /\.[cm]?[jt]sx?$/
@@ -101,31 +106,39 @@ function resolveMergeBase(root, requested) {
   throw new Error('No base: fetch origin/main or pass --base=<ref>.')
 }
 
-function fitsCommandLine(files) {
-  return files.reduce((total, file) => total + file.length + 1, 0) <= MAX_PATH_ARGUMENT_CHARS
+// Quoted and space-separated, as Windows command lines carry them.
+export function commandLineLength(files) {
+  return files.reduce((total, file) => total + file.length + 3, 0)
 }
 
-function chunkForCommandLine(files) {
+function fitsCommandLine(files) {
+  return commandLineLength(files) <= MAX_PATH_ARGUMENT_CHARS
+}
+
+function chunkForCommandLine(files, limit = MAX_PATH_ARGUMENT_CHARS) {
   const chunks = [[]]
   let length = 0
   for (const file of files) {
-    if (length + file.length + 1 > MAX_PATH_ARGUMENT_CHARS && chunks.at(-1).length > 0) {
+    const added = commandLineLength([file])
+    if (length + added > limit && chunks.at(-1).length > 0) {
       chunks.push([])
       length = 0
     }
     chunks.at(-1).push(file)
-    length += file.length + 1
+    length += added
   }
   return chunks
 }
 
 // Changed tests plus tests that import a changed module; transitive fan-out stays with CI.
+// `wrapped`: sub-projects whose `test` script runs a changed file (a test wrapper, like relay's
+// run-relay-tests.mjs), which no test imports; one grep walks the index for both.
 // `tests` is null when git grep fails; `excludeGlobs` narrows the scan (--related skips root tests).
 function selectDirectTests(root, related, excludeGlobs = []) {
   const direct = new Set(related.filter(isUnitTestFile))
   const sources = related.filter((file) => !isUnitTestFile(file))
   if (sources.length === 0) {
-    return { tests: [...direct], error: null }
+    return { tests: [...direct], wrapped: [], error: null }
   }
   const grep = spawnSync(
     'git',
@@ -136,6 +149,8 @@ function selectDirectTests(root, related, excludeGlobs = []) {
       '-E',
       '-e',
       importerPattern(sources),
+      '-e',
+      wrapperPattern(sources),
       '--',
       '*.test.ts',
       '*.test.tsx',
@@ -145,6 +160,7 @@ function selectDirectTests(root, related, excludeGlobs = []) {
       '*.test.mjs',
       '*.test.cjs',
       '*.test.jsx',
+      '*/package.json',
       ...excludeGlobs.map((glob) => `:(glob,exclude)${glob}`)
     ],
     { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
@@ -153,26 +169,39 @@ function selectDirectTests(root, related, excludeGlobs = []) {
   if (grep.status !== 0 && grep.status !== 1) {
     return {
       tests: null,
+      wrapped: [],
       error: (grep.stderr || grep.error?.message || `git grep exited ${grep.status}`).trim()
     }
   }
-  const candidates = (grep.stdout ?? '')
-    .split('\0')
-    .filter(Boolean)
+  const matches = (grep.stdout ?? '').split('\0').filter(Boolean)
+  const isManifest = (file) => path.posix.basename(file) === 'package.json'
+  const candidates = matches
+    .filter((file) => !isManifest(file))
     .map((file) => [file, readFileSync(path.join(root, file), 'utf8')])
   for (const file of selectImportingTests(sources, candidates)) {
     direct.add(file)
   }
-  return { tests: [...direct], error: null }
+  const wrapped = matches
+    .filter(isManifest)
+    .map((manifest) => path.posix.dirname(manifest))
+    .filter((dir) => {
+      const { scripts = {} } = JSON.parse(
+        readFileSync(path.join(root, dir, 'package.json'), 'utf8')
+      )
+      return testScriptEntries(dir, scripts.test ?? '').some((entry) => sources.includes(entry))
+    })
+  return { tests: [...direct], wrapped, error: null }
 }
 
-// Why: a pretest hook builds outputs in place (relay's compiles process-host's dist without its build
-// lock; cloud packages clean their dist first), and typecheck, ratchets and other tests read those
+// Why: a test lifecycle that builds (a pre/post hook, or `pnpm build && vitest run` inline) rewrites
+// outputs in place; cloud packages clean their dist first, and other sub-projects' tests read those
 // outputs. Such a sub-project runs alone after the parallel checks; an unreadable manifest counts.
-function hasPretestHook(root, packageDir) {
+function buildsDuringTests(root, packageDir) {
   try {
-    const manifest = JSON.parse(readFileSync(path.join(root, packageDir, 'package.json'), 'utf8'))
-    return Boolean(manifest.scripts?.pretest)
+    const { scripts = {} } = JSON.parse(
+      readFileSync(path.join(root, packageDir, 'package.json'), 'utf8')
+    )
+    return Boolean(scripts.pretest || scripts.posttest || /\bbuild\b/.test(scripts.test ?? ''))
   } catch {
     return true
   }
@@ -195,7 +224,8 @@ export async function planUnitTestRuns(root, plan, transitive) {
     ...new Set([...(selection.tests ?? related.filter(isUnitTestFile)), ...colocated])
   ].sort()
   let routed = routeTestFiles(candidates, { rootInclude: UNIT_INCLUDE })
-  if (routed.unowned.length > 0) {
+  let runnerDirs = []
+  if (routed.unowned.length > 0 || selection.wrapped.length > 0) {
     const { TEST_RUNNERS, collects } =
       await import('../../ci/unit-selection/check-test-file-runners.mjs')
     const runners = TEST_RUNNERS.filter((runner) => runner.packageDir).map((runner) => ({
@@ -203,13 +233,30 @@ export async function planUnitTestRuns(root, plan, transitive) {
       collects: (file) => collects(runner, file)
     }))
     routed = routeTestFiles(candidates, { rootInclude: UNIT_INCLUDE, runners })
+    runnerDirs = runners.map((runner) => runner.packageDir)
   }
   const failures = []
   if (selection.error !== null) {
     failures.push(
-      `git grep failed, so no test outside the root config that imports a changed file was selected:\n${selection.error}`
+      `git grep failed, so no test outside the root config that imports or wraps a changed file was selected:\n${selection.error}`
     )
   }
+  const unrunnable = selection.wrapped.filter((dir) => !runnerDirs.includes(dir))
+  if (unrunnable.length > 0) {
+    failures.push(
+      [
+        'check:changed cannot run these packages whose test script runs a changed file: no TEST_RUNNERS row has their packageDir, so their tests did not run:',
+        ...unrunnable
+      ].join('\n')
+    )
+  }
+  // An empty file list runs the sub-project's whole suite.
+  const projects = [
+    ...routed.projects.filter((project) => !selection.wrapped.includes(project.dir)),
+    ...selection.wrapped
+      .filter((dir) => runnerDirs.includes(dir))
+      .map((dir) => ({ dir, files: [] }))
+  ]
   if (routed.unowned.length > 0) {
     failures.push(
       [
@@ -224,9 +271,9 @@ export async function planUnitTestRuns(root, plan, transitive) {
     rootFiles: useRelated
       ? routed.rootFiles.filter((file) => colocated.includes(file))
       : routed.rootFiles,
-    projects: routed.projects.map((project) => ({
+    projects: projects.map((project) => ({
       ...project,
-      exclusive: hasPretestHook(root, project.dir)
+      exclusive: buildsDuringTests(root, project.dir)
     })),
     failures
   }
@@ -274,8 +321,9 @@ export function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unit
   if (unitRuns) {
     const workers = `--maxWorkers=${maxWorkers ?? DEFAULT_VITEST_MAX_WORKERS}`
     const { related, useRelated, rootFiles, projects, failures } = unitRuns
-    const vitest = (selection, label) =>
-      step(
+    // Independent: one root Vitest run failing says nothing about the next one.
+    const vitest = (selection, label) => ({
+      ...step(
         node,
         [
           'config/scripts/test-runtime/execution-policy/run-vitest.mjs',
@@ -286,9 +334,11 @@ export function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unit
           workers
         ],
         label
-      )
-    // A group stops at its first failure, so a failed prerequisite never runs its dependents;
-    // independent groups still run, so a root failure cannot hide sub-project results.
+      ),
+      independent: true
+    })
+    // Native runtime gates every root Vitest run in its group; separate groups always run, so a
+    // root failure cannot hide sub-project results.
     const rootGroup =
       useRelated || rootFiles.length > 0
         ? [
@@ -317,7 +367,7 @@ export function buildTasks(root, plan, { files, mergeBase, maxWorkers, bun, unit
         : []
     const projectGroups = (selected) =>
       selected.flatMap((project) =>
-        chunkForCommandLine(project.files).map((chunk) => [
+        chunkForCommandLine(project.files, MAX_SHELL_PATH_ARGUMENT_CHARS).map((chunk) => [
           step(
             node,
             [

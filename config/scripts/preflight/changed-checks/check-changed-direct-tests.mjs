@@ -39,6 +39,11 @@ export function importerPattern(files) {
   return `['"/](${[...names].join('|')})(\\.[cm]?[jt]sx?)?['"]`
 }
 
+// Any mention of a changed file's name; a `package.json` match is then checked by testScriptEntries.
+export function wrapperPattern(files) {
+  return `(${files.map((file) => escapeRegExp(path.posix.basename(file))).join('|')})`
+}
+
 function resolveSpecifier(testFile, specifier) {
   if (specifier.startsWith('.')) {
     return moduleKey(path.posix.normalize(path.posix.join(path.posix.dirname(testFile), specifier)))
@@ -65,6 +70,15 @@ export function selectImportingTests(changed, candidates) {
     }
   }
   return selected
+}
+
+// Script files a package's `test` script runs (`node ../../dev/scripts/run-x.mjs`), repo-relative.
+const SCRIPT_ARGUMENT = /(?<=^|\s)[\w.@/-]+\.[cm]?[jt]s(?=\s|$)/g
+
+export function testScriptEntries(packageDir, script) {
+  return [...script.matchAll(SCRIPT_ARGUMENT)].map(([entry]) =>
+    path.posix.normalize(path.posix.join(packageDir, entry))
+  )
 }
 
 export function isUnitTestFile(file) {
